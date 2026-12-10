@@ -51,12 +51,19 @@ KEY_MIN_INTERVAL = _float("KEY_MIN_INTERVAL", 5)
 KEY_SESSION_BUDGET = _int("KEY_SESSION_BUDGET", 0)          # 0 = off
 KEY_SESSION_WINDOW = 5 * 3600
 RATE_LIMIT_COOLDOWN = _int("RATE_LIMIT_COOLDOWN", 900)
+PAYMENT_COOLDOWN = _int("PAYMENT_COOLDOWN", 600)            # 402 (credits khatam) par key itni der rok do
 WAIT_FOR_KEY_SECONDS = _int("WAIT_FOR_KEY_SECONDS", 60)
 SCHEMA_IN_PROMPT = _bool("SCHEMA_IN_PROMPT", True)
 
 # ---- database API: save + auto login ----
 SENIORS_URL = _get("SENIORS_URL", "")      # khaali = parse karke 'parsed' status mein rok do (save baad mein)
 SAVE_CREATED_BY = _int("SAVE_CREATED_BY", 1)               # save payload mein createdBy hamesha ye
+# Bulk save API: ek call mein BULK_SIZE candidates ([{...}, {...}]). Set ho to purani single save API
+# (SENIORS_URL) use nahi hoti; structured jobs 'ready' mein jaati hain aur bulk_saver batch bhejta hai.
+BULK_SAVE_URL = _get("BULK_SAVE_URL", "")
+BULK_API_KEY = _get("BULK_API_KEY", "")                    # bulk API ke liye x-api-key header
+BULK_SIZE = _int("BULK_SIZE", 30)                          # ek bulk call mein max candidates
+BULK_MAX_WAIT = _float("BULK_MAX_WAIT", 5)                 # batch poora na ho to itni der baad bhej do (sec)
 SENIORS_LOGIN_URL =_get("SENIORS_LOGIN_URL", "")
 SENIORS_USER = _get("SENIORS_USER", "")
 SENIORS_PASS = _get("SENIORS_PASS", "")

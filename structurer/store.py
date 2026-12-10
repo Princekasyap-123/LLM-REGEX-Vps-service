@@ -1,4 +1,5 @@
 """SQLite: durable job queue + seen_phones cache (duplicate check ke liye)."""
+import json
 import os
 import sqlite3
 import threading
@@ -83,10 +84,39 @@ def claim_job():
     return r[0]
 
 
+def claim_ready(limit, max_wait):
+    """Bulk save ke liye 'ready' jobs ka batch ([] = abhi nahi bhejna). Batch tab jaata hai jab
+    limit poori ho, sabse purani ready job max_wait se zyada ruki ho, ya aur koi job aage aane wali na ho.
+    Ek batch mein ek mobile sirf ek baar (doosri job agle batch mein, wahan duplicate nikal jayegi)."""
+    now = time.time()
+    cand = rows("SELECT * FROM jobs WHERE status='ready' ORDER BY id LIMIT ?", (limit * 3,))
+    batch, mobiles = [], set()
+    for j in cand:
+        m = str(json.loads(j["result"]).get("mobile") or "")
+        if m in mobiles:
+            continue
+        mobiles.add(m)
+        batch.append(j)
+        if len(batch) == limit:
+            break
+    if not batch:
+        return []
+    oldest = min(j["updated"] for j in batch)
+    more_coming = rows("SELECT 1 FROM jobs WHERE status IN ('queued','processing') AND next_try<=? "
+                       "LIMIT 1", (now,))
+    if len(batch) < limit and now - oldest < max_wait and more_coming:
+        return []
+    ids = [j["id"] for j in batch]
+    run(f"UPDATE jobs SET status='saving', updated=? WHERE id IN ({','.join('?' * len(ids))})",
+        (now, *ids))
+    return batch
+
+
 def recover():
     """Crash/restart ke baad 'processing' jobs wapas queue mein."""
     run("UPDATE jobs SET status='queued' WHERE status='processing'")
-    if config.SENIORS_URL:                       # save API ab set hai: ruke hue jobs save karo
+    run("UPDATE jobs SET status='ready' WHERE status='saving'")     # bulk call beech mein gayi thi
+    if config.SENIORS_URL or config.BULK_SAVE_URL:   # save API ab set hai: ruke hue jobs save karo
         n = run("UPDATE jobs SET status='queued', error=NULL, next_try=0 WHERE status='parsed'").rowcount
         if n:
             log.info("requeued %d parsed jobs for saving", n)

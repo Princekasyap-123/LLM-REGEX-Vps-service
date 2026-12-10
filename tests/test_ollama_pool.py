@@ -64,3 +64,9 @@ def test_blocked_key_is_skipped_next_time():
         return ok_resp()
     run(handler)
     assert "Bearer k1" not in seen
+
+
+def test_402_out_of_credits_pauses_key_and_raises_no_key():
+    with pytest.raises(op.NoKeyAvailable):          # crash (RuntimeError) nahi: job attempts nahi jalte
+        run(lambda req: httpx.Response(402, json={"error": "Add usage credits"}))
+    assert all(k.blocked_until > 0 for k in op.keys)

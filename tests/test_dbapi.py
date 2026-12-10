@@ -123,3 +123,29 @@ def test_save_already_exists_raises_special_error():
             await api.save(c, {"x": 1}, "t")
     with pytest.raises(AlreadyExists):
         asyncio.run(go())
+
+
+def test_save_bulk_posts_array_and_returns_counts(monkeypatch):
+    monkeypatch.setattr(config, "BULK_SAVE_URL", "http://db.test/bulk")
+    monkeypatch.setattr(config, "SENIORS_LOGIN_URL", "")
+    monkeypatch.setattr(config, "BULK_API_KEY", "secret-key")
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        seen["key"] = request.headers.get("x-api-key")
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"status": True, "data": {"inserted_mobiles": ["9"], "duplicate_mobiles": []}})
+
+    async def go(h):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(h)) as c:
+            return await DbApi().save_bulk(c, [{"mobile": "9"}, {"mobile": "8"}], "t")
+    assert asyncio.run(go(handler))["data"]["inserted_mobiles"] == ["9"]
+    assert isinstance(seen["body"], list) and len(seen["body"]) == 2        # JSON array jaata hai
+    assert seen["key"] == "secret-key" and seen["auth"] is None             # x-api-key, Bearer nahi
+    with pytest.raises(ApiError, match="BULK_API_KEY"):                      # galat key = saaf error
+        asyncio.run(go(lambda r: httpx.Response(401, json={"message": "Unauthorized"})))
+    with pytest.raises(ApiError):                                            # status:false = poora batch reject
+        asyncio.run(go(lambda r: httpx.Response(200, json={"status": False, "message": "bad"})))
+    with pytest.raises(ApiError):
+        asyncio.run(go(lambda r: httpx.Response(500, text="boom")))

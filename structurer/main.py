@@ -16,9 +16,10 @@ async def lifespan(app: FastAPI):
     store.recover()
     app.state.client = httpx.AsyncClient(timeout=config.HTTP_TIMEOUT)
     tasks = pipeline.start_background()
-    log.info("started: %d workers, %d Ollama keys, model=%s, duplicate-check=%s",
+    log.info("started: %d workers, %d Ollama keys, model=%s, duplicate-check=%s, save=%s",
              config.WORKERS, len(keys), config.OLLAMA_MODEL,
-             "api+cache" if config.DUPLICATE_CHECK_API_URL else "cache-only")
+             "api+cache" if config.DUPLICATE_CHECK_API_URL else "cache-only",
+             f"bulk x{config.BULK_SIZE}" if config.BULK_SAVE_URL else "single")
     yield
     for t in tasks:
         t.cancel()

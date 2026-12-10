@@ -100,6 +100,12 @@ async def llm_structure(client, text, schema, tag):
             last = f"key{k.idx + 1} 429"
             log.warning("%s key #%d hit 429 after %d ok calls -> fallback", tag, k.idx + 1, k.ok)
             continue
+        if r.status_code == 402:                      # credits khatam: crash nahi, key rok ke agli try
+            k.blocked_until = time.time() + config.PAYMENT_COOLDOWN
+            last = f"key{k.idx + 1} out of credits (402)"
+            log.error("%s %s -> key paused %ds, add Ollama usage credits", tag, last,
+                      config.PAYMENT_COOLDOWN)
+            continue
         if r.status_code in (401, 403):
             k.blocked_until = time.time() + 3600
             last = f"key{k.idx + 1} auth {r.status_code}"

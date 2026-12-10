@@ -278,5 +278,33 @@ class DbApi:
             raise ApiError(f"DB API rejected: {r.status_code} {str(j)[:300]}")
         return j if isinstance(j, dict) else {"data": j}
 
+    async def save_bulk(self, client, payloads, tag):
+        """White Force bulk import: POST [candidate, ...] ->
+        {"status": true, "data": {"total_received", "inserted", "inserted_mobiles", "duplicates",
+        "duplicate_mobiles", "failed", "errors"}}. Poora batch fail ho (non-2xx / status false) to ApiError;
+        per-candidate natija data.inserted_mobiles / duplicate_mobiles se milta hai."""
+        headers = {"Content-Type": "application/json"}
+        if config.BULK_API_KEY:
+            headers["x-api-key"] = config.BULK_API_KEY          # bulk API Bearer token nahi, x-api-key leti hai
+        try:
+            r = await self._send(client, "POST", config.BULK_SAVE_URL, tag, kind="save",
+                                 json=payloads, headers=headers)
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            raise ApiError(f"bulk save network: {e}")
+        if r.status_code in (401, 403):
+            raise ApiError(f"bulk save auth rejected ({r.status_code}): check BULK_API_KEY")
+        if r.status_code == 429:
+            raise ApiError("bulk save API rate limited (429) even after retries")
+        try:
+            j = r.json()
+        except Exception:
+            raise ApiError(f"bulk save non-json response {r.status_code}: {r.text[:200]}")
+        flags = [j.get(k) for k in ("status", "success") if isinstance(j, dict) and k in j]
+        if not 200 <= r.status_code < 300 or any(f in (False, "error", "failed", "fail") for f in flags):
+            raise ApiError(f"bulk save rejected: {r.status_code} {str(j)[:300]}")
+        if not isinstance(j, dict) or not isinstance(j.get("data"), dict):
+            raise ApiError(f"bulk save: unexpected response {str(j)[:300]}")
+        return j
+
 
 api = DbApi()

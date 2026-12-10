@@ -2,6 +2,8 @@
 import asyncio
 import hashlib
 import json
+import re
+import time
 
 import httpx
 
@@ -14,6 +16,7 @@ from .schema import CANDIDATE_SCHEMA, GROUND_FIELDS, llm_schema
 
 
 _wake = None          # asyncio.Event: submit set karta hai, idle workers wait karte hain
+_bulk_wake = None     # asyncio.Event: job 'ready' hone par bulk_saver ko jagata hai
 
 
 # ------------------------------------------------------------------ duplicate check
@@ -159,9 +162,9 @@ async def process(job, client):
         data, via, key_no = out
         store.set_job(jid, result=json.dumps(data), via=via, key_used=key_no)
 
-    if not config.SENIORS_URL:                        # save API abhi nahi: result rakho, baad mein save hoga
-        store.set_job(jid, status="parsed", error="waiting for SENIORS_URL", raw_text=None)
-        log.info("%s parsed, held (SENIORS_URL not set)", tag)
+    if not (config.BULK_SAVE_URL or config.SENIORS_URL):   # save API abhi nahi: result rakho, baad mein save hoga
+        store.set_job(jid, status="parsed", error="waiting for save URL", raw_text=None)
+        log.info("%s parsed, held (BULK_SAVE_URL / SENIORS_URL not set)", tag)
         return
 
     if not data.get("phone"):                         # save API ko mobile chahiye ("Mobile can not be empty")
@@ -174,29 +177,24 @@ async def process(job, client):
         log.warning("%s skipped: no name parsed, save API requires name", tag)
         return
 
+    if config.BULK_SAVE_URL:                          # bulk mode: save yahan nahi, bulk_saver batch mein bhejega
+        store.set_job(jid, status="ready", error=None, raw_text=None)
+        if _bulk_wake is not None:
+            _bulk_wake.set()
+        log.info("%s structured via=%s -> ready for bulk save", tag, via)
+        return
+
     payload = to_payload(data, job["portal"], job["created_by"])
     if config.LOG_PAYLOAD:
         log.info("%s SAVE PAYLOAD (via=%s) ->\n%s", tag, via,
                  json.dumps(payload, indent=2, ensure_ascii=False))
     try:
         resp = await api.save(client, payload, tag)
-    except AlreadyExists as e:
-        # Save API ne 'User Already Exists' kaha. Seedha already_parsed mat maano: ho sakta hai pehle
-        # ka fail hua save adhoora record chhod gaya ho. Check API se confirm karo.
-        # Check khud fail ho to ApiError upar jaata hai -> worker retry karega.
-        confirmed = await api.exists(client, data.get("phone"), data.get("email"), tag)
-        if confirmed:
-            store.set_job(jid, status="already_parsed", error=None, raw_text=None)
-            for k in _keys(data.get("phone"), data.get("email")):
-                store.seen_add(k, "db_api")
-            log.info("%s already in DB (save API: %s; check API confirmed) -> marked already_parsed", tag, e)
-        else:
-            store.set_job(jid, status="failed",
-                          error="save API says 'already exists' but check API says not found: "
-                                "possible half-created record, check DB manually")
-            log.error("%s save API says already exists (%s) but check API does NOT find phone=%s -> "
-                      "marked failed, NOT cached (possible orphan record in DB)",
-                      tag, e, mask(data.get("phone")))
+    except AlreadyExists as e:                        # DB mein pehle se hai: retry/confirm nahi, agla job
+        store.set_job(jid, status="already_parsed", error=None, raw_text=None)
+        for k in _keys(data.get("phone"), data.get("email")):
+            store.seen_add(k, "db_api")
+        log.info("%s already in DB (save API: %s) -> marked already_parsed", tag, e)
         return
     if config.LOG_PAYLOAD:
         log.info("%s SAVE RESPONSE <- %s", tag, json.dumps(resp, ensure_ascii=False)[:1000])
@@ -221,7 +219,6 @@ async def worker(n):
             try:
                 await process(job, client)
             except NoKeyAvailable as e:
-                import time
                 store.set_job(job["id"], status="queued", next_try=time.time() + 300,
                               error=f"waiting for Ollama key: {e}")
                 log.warning("job %s: no Ollama key free (%s), retry in 5 min", job["id"], e)
@@ -230,6 +227,74 @@ async def worker(n):
             except Exception as e:
                 log.exception("job %s crashed", job["id"])
                 store.retry_or_fail(job, f"{type(e).__name__}: {e}", "crash")
+
+
+def _mob(m):
+    """Mobile ko 10 digit string banao (API response ke format se fark na pade)."""
+    return re.sub(r"\D", "", str(m or ""))[-10:]
+
+
+async def flush_ready(client, force=False):
+    """'ready' jobs ka ek batch (max BULK_SIZE) ek bulk API call mein bhejo aur har job ka natija lagao.
+    Return = is call mein kitni jobs li gayin (0 = abhi batch bhejne layak nahi). force=True: wait na karo."""
+    jobs = store.claim_ready(config.BULK_SIZE, 0 if force else config.BULK_MAX_WAIT)
+    if not jobs:
+        return 0
+    tag = f"bulk[{len(jobs)}]"
+    handled = set()
+    try:
+        items = []
+        for j in jobs:
+            data = json.loads(j["result"])
+            items.append((j, data, to_payload(data, j["portal"], j["created_by"])))
+        t0 = time.monotonic()
+        resp = await api.save_bulk(client, [p for _, _, p in items], tag)
+        d = resp["data"]
+        inserted = {_mob(m) for m in d.get("inserted_mobiles") or []}
+        dups = {_mob(m) for m in d.get("duplicate_mobiles") or []}
+        errors = d.get("errors") or []
+        log.info("%s DONE in %.1fs: received=%s inserted=%s duplicates=%s failed=%s", tag,
+                 time.monotonic() - t0, d.get("total_received"), d.get("inserted"), d.get("duplicates"),
+                 d.get("failed"))
+        if config.LOG_PAYLOAD or errors:
+            log.info("%s RESPONSE <- %s", tag, json.dumps(resp, ensure_ascii=False)[:1500])
+        for j, data, p in items:
+            m, keys = _mob(p["mobile"]), _keys(data.get("phone"), data.get("email"))
+            if m in inserted:
+                store.set_job(j["id"], status="done", error=None,
+                              db_response=json.dumps({"bulk": True, "result": "inserted", "batch": len(items)}))
+                for k in keys:
+                    store.seen_add(k, "saved")
+            elif m in dups:                           # DB mein pehle se hai: retry nahi, agla
+                store.set_job(j["id"], status="already_parsed", error=None, raw_text=None)
+                for k in keys:
+                    store.seen_add(k, "db_api")
+            else:                                     # na inserted, na duplicate: failed/ya response mein nahi
+                store.retry_or_fail(j, f"bulk save: mobile not inserted: {json.dumps(errors, ensure_ascii=False)[:300]}",
+                                    "DB API")
+            handled.add(j["id"])
+    except ApiError as e:
+        for j in jobs:
+            if j["id"] not in handled:
+                store.retry_or_fail(j, str(e), "DB API")
+    except Exception as e:
+        log.exception("%s crashed", tag)
+        for j in jobs:
+            if j["id"] not in handled:
+                store.retry_or_fail(j, f"{type(e).__name__}: {e}", "crash")
+    return len(jobs)
+
+
+async def bulk_saver():
+    async with httpx.AsyncClient(timeout=config.HTTP_TIMEOUT) as client:
+        while True:
+            _bulk_wake.clear()                        # clear pehle, claim baad mein: wake miss nahi hota
+            if await flush_ready(client):
+                continue                              # backlog ho to turant agla batch
+            try:                                      # timeout: BULK_MAX_WAIT wale partial batch ke liye
+                await asyncio.wait_for(_bulk_wake.wait(), 1)
+            except asyncio.TimeoutError:
+                pass
 
 
 async def housekeeping():
@@ -241,8 +306,11 @@ async def housekeeping():
 
 
 def start_background():
-    global _wake
+    global _wake, _bulk_wake
     _wake = asyncio.Event()
     tasks = [asyncio.create_task(worker(i)) for i in range(config.WORKERS)]
+    if config.BULK_SAVE_URL:
+        _bulk_wake = asyncio.Event()
+        tasks.append(asyncio.create_task(bulk_saver()))
     tasks.append(asyncio.create_task(housekeeping()))
     return tasks

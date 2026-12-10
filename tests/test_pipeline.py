@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 
 import httpx
@@ -230,33 +231,21 @@ def test_http_end_to_end(fake, monkeypatch):
         assert r.status_code == 200 and r.json()["status"] == "already_parsed"
 
 
-def _save_already_exists(fake, monkeypatch, confirmed):
+def test_save_says_already_exists_marks_already_parsed_without_check(fake, monkeypatch):
     from structurer.dbapi import AlreadyExists
     async def exists_raises(client, payload, tag):
         raise AlreadyExists("User Already Exists")
     monkeypatch.setattr(api, "save", exists_raises)
-    calls = []
-    async def exists(client, phone, email, tag):       # 1st = worker precheck (not found), 2nd = confirm after save
-        calls.append(1)
-        return confirmed and len(calls) > 1
-    monkeypatch.setattr(api, "exists", exists)
     async def go():
         async with httpx.AsyncClient() as c:
             await pipeline.submit_candidate(c, sample("ritesh.txt"), "recruiter.shine.com", 1)
+            before = fake.check_calls
             await pipeline.process(store.claim_job(), c)
-    run(go())
-
-
-def test_save_says_already_exists_marks_already_parsed(fake, monkeypatch):
-    _save_already_exists(fake, monkeypatch, confirmed=True)
+            return fake.check_calls - before
+    extra = run(go())
     assert store.rows("SELECT status FROM jobs")[0]["status"] == "already_parsed"
     assert store.seen_has("9999368246")
-
-
-def test_save_says_already_exists_but_check_disagrees_marks_failed(fake, monkeypatch):
-    _save_already_exists(fake, monkeypatch, confirmed=False)
-    assert store.rows("SELECT status FROM jobs")[0]["status"] == "failed"
-    assert not store.seen_has("9999368246")
+    assert extra == 1                                  # sirf worker ka pehla precheck, save ke baad confirm nahi
 
 
 def test_no_phone_is_skipped_not_sent(fake):
@@ -294,3 +283,161 @@ def test_llm_check_mode_still_checks_before_llm(fake, monkeypatch):
             await pipeline.process(store.claim_job(), c)
     run(go())
     assert store.rows("SELECT status FROM jobs")[0]["status"] == "already_parsed" and fake.saved == []
+
+
+# ------------------------------------------------------------------ bulk save
+class FakeBulk:
+    """White Force bulk API ka nakli version: {inserted_mobiles, duplicate_mobiles} wapas karta hai."""
+    def __init__(self, known=()):
+        self.known, self.calls, self.fail = set(known), [], 0
+        self.drop = set()                            # in mobiles ka koi natija nahi (failed jaisa)
+
+    async def save_bulk(self, client, payloads, tag):
+        if self.fail:
+            self.fail -= 1
+            raise ApiError("bulk save rejected: 500 boom")
+        self.calls.append(payloads)
+        ins, dup = [], []
+        for p in payloads:
+            m = p["mobile"]
+            if m in self.drop:
+                continue
+            (dup if m in self.known else ins).append(m)
+            self.known.add(m)
+        return {"status": True, "data": {"total_received": len(payloads), "inserted": len(ins),
+                "inserted_mobiles": ins, "duplicates": len(dup), "duplicate_mobiles": dup,
+                "failed": 0, "errors": []}}
+
+
+@pytest.fixture
+def bulk(fake, monkeypatch):
+    from structurer import config
+    b = FakeBulk()
+    monkeypatch.setattr(config, "BULK_SAVE_URL", "http://dbapi.test/bulk")
+    monkeypatch.setattr(api, "save_bulk", b.save_bulk)
+    async def single_must_not_run(*a, **k):
+        raise AssertionError("single save API must not be used in bulk mode")
+    monkeypatch.setattr(api, "save", single_must_not_run)
+    return b
+
+
+def _submit_and_process(names):
+    async def go():
+        async with httpx.AsyncClient() as c:
+            for n in names:
+                await pipeline.submit_candidate(c, sample(n), "recruiter.shine.com", 1)
+            for _ in names:
+                await pipeline.process(store.claim_job(), c)
+    run(go())
+
+
+def _flush(**kw):
+    async def go():
+        async with httpx.AsyncClient() as c:
+            return await pipeline.flush_ready(c, **kw)
+    return run(go())
+
+
+def test_bulk_jobs_wait_ready_then_one_call_saves_all(bulk):
+    _submit_and_process(["ritesh.txt", "divay.txt"])
+    st = {r["status"] for r in store.rows("SELECT status FROM jobs")}
+    assert st == {"ready"} and bulk.calls == []              # structure ho gaye, abhi save nahi
+    assert _flush(force=True) == 2
+    assert len(bulk.calls) == 1 and len(bulk.calls[0]) == 2   # ek hi API call, 2 candidates
+    assert bulk.calls[0][0]["data"]["name"] and bulk.calls[0][0]["created_by"] == 1
+    assert {r["status"] for r in store.rows("SELECT status FROM jobs")} == {"done"}
+    assert store.seen_has("9999368246")
+
+
+def test_bulk_duplicates_become_already_parsed(bulk):
+    bulk.known.add("9999368246")
+    _submit_and_process(["ritesh.txt", "divay.txt"])
+    _flush(force=True)
+    by = {r["status"] for r in store.rows("SELECT status FROM jobs")}
+    assert by == {"already_parsed", "done"}
+    assert store.seen_has("9999368246")
+
+
+def test_bulk_not_inserted_mobile_is_retried_and_reused_without_reparse(bulk):
+    bulk.drop.add("9999368246")
+    _submit_and_process(["ritesh.txt", "divay.txt"])
+    _flush(force=True)
+    r = store.rows("SELECT status, attempts, result FROM jobs ORDER BY id")
+    assert [x["status"] for x in r] == ["queued", "done"] and r[0]["attempts"] == 1 and r[0]["result"]
+    bulk.drop.clear()
+    store.run("UPDATE jobs SET next_try=0")
+    async def go():
+        async with httpx.AsyncClient() as c:
+            await pipeline.process(store.claim_job(), c)       # result reuse -> ready
+            await pipeline.flush_ready(c, force=True)
+    run(go())
+    assert {x["status"] for x in store.rows("SELECT status FROM jobs")} == {"done"}
+
+
+def test_bulk_whole_batch_api_failure_retries_every_job(bulk):
+    bulk.fail = 1
+    _submit_and_process(["ritesh.txt", "divay.txt"])
+    _flush(force=True)
+    assert [x["status"] for x in store.rows("SELECT status FROM jobs")] == ["queued", "queued"]
+    store.run("UPDATE jobs SET next_try=0")
+    async def go():
+        async with httpx.AsyncClient() as c:
+            for _ in range(2):
+                await pipeline.process(store.claim_job(), c)
+            await pipeline.flush_ready(c, force=True)
+    run(go())
+    assert {x["status"] for x in store.rows("SELECT status FROM jobs")} == {"done"}
+
+
+def test_bulk_batch_size_cap_and_partial_batch_waits(bulk, monkeypatch):
+    from structurer import config
+    monkeypatch.setattr(config, "BULK_SIZE", 2)
+    monkeypatch.setattr(config, "BULK_MAX_WAIT", 3600)
+    for i in range(3):
+        jid = store.add_job(f"h{i}", "shine", 1, "x")
+        store.set_job(jid, status="ready", result=json.dumps({"mobile": f"900000000{i}", "name": "N"}))
+    assert _flush() == 2                                       # poora batch (2) turant, 3rd baaki
+    assert _flush() == 1                                       # 1 ready, aur koi job aane wali nahi -> turant
+    store.add_job("hq", "shine", 1, "x")                       # ek queued job aane wali hai
+    jid = store.add_job("hr", "shine", 1, "x")
+    store.set_job(jid, status="ready", result=json.dumps({"mobile": "9111111111", "name": "N"}))
+    assert _flush() == 0                                       # partial + aur jobs aa rahi + max_wait baaki
+
+
+def test_bulk_same_mobile_only_once_per_batch(bulk):
+    for i in range(2):
+        jid = store.add_job(f"s{i}", "shine", 1, "x")
+        store.set_job(jid, status="ready", result=json.dumps({"mobile": "9222222222", "name": "N",
+                                                              "email": None, "phone": "9222222222"}))
+    assert _flush(force=True) == 1 and len(bulk.calls[0]) == 1
+    assert _flush(force=True) == 1                             # doosri agle batch mein -> duplicate
+    assert sorted(r["status"] for r in store.rows("SELECT status FROM jobs")) == ["already_parsed", "done"]
+
+
+def test_restart_requeues_saving_jobs_as_ready(bulk):
+    jid = store.add_job("sv", "shine", 1, "x")
+    store.set_job(jid, status="saving", result="{}")
+    store.recover()
+    assert store.rows("SELECT status FROM jobs")[0]["status"] == "ready"
+
+
+def test_bulk_end_to_end_http(bulk):
+    hdr = {"x-api-key": "test-key"}
+    with TestClient(app) as client:
+        store.run("DELETE FROM jobs")                          # lifespan DB shared hai: pichhle tests ka kachra hatao
+        store.run("DELETE FROM seen_phones")
+        items = [{"text": sample(n), "portal": "recruiter.shine.com"} for n in ("ritesh.txt", "divay.txt")]
+        assert client.post("/submit/batch", json={"items": items}, headers=hdr).status_code == 200
+        for _ in range(60):                                    # worker + bulk_saver (background)
+            if len(bulk.known) == 2:
+                break
+            time.sleep(0.25)
+        assert len(bulk.known) == 2 and len(bulk.calls) == 1   # dono ek hi bulk call mein
+        for _ in range(20):
+            sts = {r["status"] for r in store.rows("SELECT status FROM jobs")}
+            if sts == {"done"}:
+                break
+            time.sleep(0.25)
+        assert sts == {"done"}
+        store.run("DELETE FROM jobs")
+        store.run("DELETE FROM seen_phones")
